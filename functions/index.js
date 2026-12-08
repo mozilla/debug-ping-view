@@ -12,9 +12,7 @@ const { gzip, ungzip } = require('node-gzip');
 const fs = require('fs');
 const util = require('util');
 
-async function getJsonValidator() {
-  console.log("Creating schema validator...")
-
+async function getJsonValidator(previous) {
   // first, try fetching latest schema from Firestore
   const db = admin.firestore();
   const latestSchema = await db.collection('glean_schemas').doc('latest').get();
@@ -33,6 +31,11 @@ async function getJsonValidator() {
     schemaVersion = "bundled";
   }
 
+  if (previous && previous.schemaVersion === schemaVersion) {
+    return previous;
+  }
+
+  console.log("Creating schema validator...")
   const gleanSchema = schema;
 
   const Ajv = require('ajv');
@@ -44,7 +47,32 @@ async function getJsonValidator() {
   };
 }
 
-const schemaValidator = getJsonValidator();
+// How often a warm instance re-reads the latest schema from Firestore.
+const SCHEMA_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+
+let cachedValidator = null;
+let lastSchemaCheck = 0;
+
+async function getSchemaValidator() {
+  if (cachedValidator && Date.now() - lastSchemaCheck < SCHEMA_REFRESH_INTERVAL_MS) {
+    return cachedValidator;
+  }
+  lastSchemaCheck = Date.now();
+  try {
+    cachedValidator = await getJsonValidator(cachedValidator);
+  } catch (e) {
+    // Keep the previous validator if there is one.
+    if (!cachedValidator) {
+      throw e;
+    }
+    console.error(`Schema refresh failed, keeping version ${cachedValidator.schemaVersion}:`, e);
+  }
+  return cachedValidator;
+}
+
+function resetSchemaValidatorCache() {
+  cachedValidator = null;
+}
 
 // Firestore document size limit is approximately 1MB, but we'll use a conservative limit
 const MAX_PAYLOAD_SIZE = 900000; // 900KB to leave room for other fields
@@ -134,7 +162,7 @@ function sanitize(value) {
 async function revalidateAndGetErrorFields(pubSubMessage, rawPing, error) {
   if (error) {
     // Glean ping from unreleased or development app - let's validate against Glean schema
-    const validator = await schemaValidator;
+    const validator = await getSchemaValidator();
     const validate = validator.validator;
     const schemaVersion = validator.schemaVersion;
 
@@ -230,3 +258,9 @@ exports.gleanSchemaLoader = schemaLoader.gleanSchemaLoader;
 
 const garbageCollector = require('./garbageCollector');
 exports.removeOutdatedPings = garbageCollector.removeOutdatedPings;
+
+exports.testables = {
+  getSchemaValidator,
+  resetSchemaValidatorCache,
+  SCHEMA_REFRESH_INTERVAL_MS,
+};

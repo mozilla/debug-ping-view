@@ -9,6 +9,7 @@ const assert = chai.assert;
 const expect = chai.expect;
 
 const sinon = require('sinon');
+const { gzip } = require('node-gzip');
 
 // Require firebase-admin so we can stub out some of its methods.
 const admin = require('firebase-admin');
@@ -34,15 +35,12 @@ describe('Cloud Functions', () => {
   });
 
   describe('debugPing', () => {
-    let oldFirestore;
-    before(() => {
-      // Save the old database method so it can be restored after the test.
-      oldFirestore = admin.firestore;
-    });
+    let firestoreGetter;
 
     after(() => {
-      // Restoring admin.database() to the original method.
-      admin.firestore = oldFirestore;
+      if (firestoreGetter) {
+        firestoreGetter.restore();
+      }
     });
 
     it('should return domain verification tag on GET request', (done) => {
@@ -67,7 +65,7 @@ describe('Cloud Functions', () => {
       const pingDocStub = sinon.stub();
       const batchSetStub = sinon.stub();
 
-      Object.defineProperty(admin, 'firestore', { get: () => firestoreStub });
+      firestoreGetter = sinon.stub(admin, 'firestore').get(() => firestoreStub);
       firestoreStub.returns({
         batch: batchStub,
         collection: collectionStub
@@ -140,6 +138,89 @@ describe('Cloud Functions', () => {
       };
 
       functionsUnderTest.debugPing(req, res);
+    });
+  });
+
+  describe('schema validator refresh', () => {
+    let getSchemaValidator, resetSchemaValidatorCache, SCHEMA_REFRESH_INTERVAL_MS;
+    let firestoreGetter, schemaGet, batchSet, clock;
+
+    const setLatest = (version) => {
+      schemaGet.resolves({exists: true, data: () => ({deployTimestamp: version, schema: '{}'})});
+    };
+
+    // Sends an error ping to decoderError and returns the fields it stored for the ping.
+    const sendErrorPing = async () => {
+      batchSet.resetHistory();
+      const data = (await gzip(JSON.stringify({client_info: {}}))).toString('base64');
+      const req = {
+        method: 'POST',
+        body: {message: {attributes: {x_debug_id: 'test-session', document_id: 'doc-1'}, data: data}},
+      };
+      await new Promise((resolve) => {
+        functionsUnderTest.decoderError(req, {status() { return this; }, end: resolve});
+      });
+      return batchSet.getCalls().find((call) => call.args[0].collection === 'pings').args[1];
+    };
+
+    before(() => {
+      ({getSchemaValidator, resetSchemaValidatorCache, SCHEMA_REFRESH_INTERVAL_MS} = functionsUnderTest.testables);
+      schemaGet = sinon.stub();
+      batchSet = sinon.stub();
+      const db = {
+        batch: () => ({set: batchSet, commit: () => Promise.resolve()}),
+        collection: (name) => ({
+          doc: () => (name === 'glean_schemas' ? {get: schemaGet} : {collection: name}),
+        }),
+      };
+      firestoreGetter = sinon.stub(admin, 'firestore').get(() => () => db);
+    });
+
+    after(() => {
+      firestoreGetter.restore();
+    });
+
+    beforeEach(() => {
+      resetSchemaValidatorCache();
+      schemaGet.reset();
+      clock = sinon.useFakeTimers({now: Date.parse('2026-12-04T10:00:00Z'), toFake: ['Date']});
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    it('validates error pings against a new schema once the refresh interval has passed', async () => {
+      setLatest('202611270230');
+      assert.equal((await sendErrorPing()).debugViewSchemaVersion, '202611270230');
+
+      setLatest('202612040250');
+      clock.tick(SCHEMA_REFRESH_INTERVAL_MS - 1);
+      assert.equal((await sendErrorPing()).debugViewSchemaVersion, '202611270230');
+      assert.equal(schemaGet.callCount, 1);
+
+      clock.tick(1);
+      assert.equal((await sendErrorPing()).debugViewSchemaVersion, '202612040250');
+      assert.equal(schemaGet.callCount, 2);
+    });
+
+    it('keeps the previous validator when a refresh fails', async () => {
+      setLatest('202612040250');
+      const first = await getSchemaValidator();
+
+      schemaGet.onCall(1).rejects(new Error('firestore unavailable'));
+      clock.tick(SCHEMA_REFRESH_INTERVAL_MS);
+      assert.strictEqual(await getSchemaValidator(), first);
+      assert.equal(schemaGet.callCount, 2);
+    });
+
+    it('reads Firestore again after a failed first load', async () => {
+      schemaGet.onCall(0).rejects(new Error('firestore unavailable'));
+      const error = await getSchemaValidator().catch((e) => e);
+      assert.match(error.message, /firestore unavailable/);
+
+      setLatest('202612040250');
+      assert.equal((await getSchemaValidator()).schemaVersion, '202612040250');
     });
   });
 })
